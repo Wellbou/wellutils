@@ -1,0 +1,94 @@
+.TH WREP 1 "October 2026" "wellutils 1.4.0-55" "wellutils"
+.SH NAME
+wrep \- repeat a command with in-place terminal refresh
+.SH SYNOPSIS
+.B wrep
+.RI ' command ' [ interval ]
+.br
+.B wrep
+.IR command ... " [" interval ]
+.br
+.B wrep
+.RI "[ " OPTIONS " ] -- " command ...
+.SH DESCRIPTION
+.B wrep
+is an ultra-light
+.BR watch (1)-like
+tool: it runs the given command again and again, redrawing the
+terminal in place so the output stays on screen and pleases the eye.
+.PP
+If the last positional argument looks like a number it is treated as
+the interval in seconds (fractions like 0.5 are allowed, default 2).
+Use
+.B -n
+or
+.B --
+to disambiguate commands that end in a number.
+.PP
+On a terminal the screen is redrawn with
+.BR tput (1)
+(home + clear-to-end), the cursor is hidden while running and restored
+on exit, and a header shows the command, interval, iteration number,
+clock and exit code. When stdout is not a terminal (pipe/file) blocks
+with a timestamp are printed instead, without clearing.
+.SH OPTIONS
+.TP
+.BR \-n ", " \-\-interval " " SEC
+Pause between runs in seconds (default 2). Fractions allowed.
+.TP
+.BR \-t ", " \-\-no-title
+Hide the header line.
+.TP
+.BI \-\-color " always|auto|never"
+Colour mode (default \fBauto\fR).
+.TP
+.B \-\-plain
+Same as \fB--no-title --color never\fR (for pipes/logs).
+.TP
+.BR \-e ", " \-\-errexit
+Exit as soon as the command returns non-zero.
+.TP
+.BR \-\-ns ", " \-\-no-sleep
+Prevent auto-sleep while running: hold a
+.BR systemd-inhibit (1)
+lock for
+.I idle:sleep
+plus
+.BR xdg-screensaver (1)
+reset each tick (X11/KDE fallback). Shown as
+.I no-sleep
+in the header.
+.TP
+.BR \-h ", " \-\-help
+Show usage and exit.
+.TP
+.BR \-V ", " \-\-version
+Print version and exit.
+.SH EXAMPLES
+.TP
+.B wrep 'wtemp --plain' 1
+Live temperature monitor, refresh every second.
+.TP
+.B wrep -n 0.5 -- df -h
+Disk usage twice a second.
+.TP
+.B wrep -n 2 -- echo 1
+The command itself ends in a number, so \fB--\fR is required.
+.TP
+.B wrep --ns 'wtemp --plain' 1
+Live temperature monitor that also blocks auto-sleep/screensaver.
+.SH EXIT STATUS
+.TP
+.B 0
+Success (including Ctrl+C).
+.TP
+.B 2
+Invalid command-line usage.
+.TP
+.BR * " (with --errexit)"
+The exit code of the failing command.
+.SH AUTHOR
+wellbou_
+.SH SEE ALSO
+.BR watch (1),
+.BR wellsensors (1)

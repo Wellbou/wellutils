@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+# wrep v1.1 -- сверхлёгкий watch: повтор команды в терминале с обновлением.
+# Part of wellutils by wellbou_
+# Зависимости: только bash + sleep + date + tput (опционально). Без wellutils-lib.
+# Для --ns дополнительно: systemd-inhibit (опционально) + xdg-screensaver (fallback).
+set -uo pipefail
+
+_WREP_VERSION="1.1"
+
+INTERVAL=""
+NO_TITLE=0
+COLOR_MODE="auto"   # always|never|auto
+ERREXIT=0
+NO_SLEEP=0
+CMD=()
+CMD_DASHDASH=0
+
+usage() {
+    cat <<'EOF'
+wrep - сверхлёгкий повтор команды с обновлением экрана
+
+Использование:
+  wrep 'команда' [интервал]        например: wrep 'wtemp --plain' 1
+  wrep команда... [интервал]       например: wrep df -h 2
+  wrep -n СЕК -- команда...        например: wrep -n 1 -- wtemp --plain
+  wrep [опции] 'команда' [интервал]
+
+Интервал - секунды (можно дробные: 0.5). По умолчанию 2.
+Если последний аргумент похож на число - считается интервалом.
+Чтобы команда заканчивалась числом - используйте -n / -- :
+  wrep -n 2 -- echo 1
+
+Опции:
+  -n, --interval СЕК   пауза между запусками (по умолч. 2)
+  -t, --no-title       без шапки-заголовка
+      --color always|auto|never   цветной вывод (auto = tty)
+      --plain          то же что --no-title --color never (для пайпов/логов)
+  -e, --errexit        выйти если команда вернула не-ноль
+      --ns, --no-sleep  запретить автосон/скринсейвер пока работает wrep
+                       (systemd-inhibit sleep:idle + xdg-screensaver reset)
+  -h, --help           эта справка
+  -V, --version        версия
+
+Управление: Ctrl+C - выход. Экран обновляется на месте, курсор прячется.
+При перенаправлении в файл/пайп - просто печатает блоки с датой, без очистки.
+Коды выхода: 0 ок, 2 ошибка использования.
+EOF
+}
+
+version() { printf 'wrep %s\n' "$_WREP_VERSION"; }
+
+is_number() { [[ "$1" =~ ^[0-9]+(\.[0-9]+)?$ ]]; }
+is_zero() { [[ "$1" =~ ^0+(\.0+)?$ ]]; }
+
+# ─── разбор аргументов (вручную, без getopt - легче) ───
+while (( $# > 0 )); do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        -V|--version) version; exit 0 ;;
+        -n|--interval)
+            [[ $# -ge 2 ]] || { echo "wrep: --interval требует значение" >&2; exit 2; }
+            INTERVAL="$2"; shift 2; continue ;;
+        --interval=*) INTERVAL="${1#*=}"; shift; continue ;;
+        -n*) INTERVAL="${1#-n}"; shift; continue ;;   # -n5
+        -t|--no-title) NO_TITLE=1; shift; continue ;;
+        --color) [[ $# -ge 2 ]] || { echo "wrep: --color требует always|never|auto" >&2; exit 2; }
+            COLOR_MODE="$2"; shift 2; continue ;;
+        --color=*) COLOR_MODE="${1#*=}"; shift; continue ;;
+        --plain) NO_TITLE=1; COLOR_MODE="never"; shift; continue ;;
+        -e|--errexit) ERREXIT=1; shift; continue ;;
+        --ns|--no-sleep) NO_SLEEP=1; shift; continue ;;
+        --) CMD_DASHDASH=1; shift; while (( $# > 0 )); do CMD+=("$1"); shift; done; break ;;
+        --*) echo "wrep: неизвестная опция: $1 (см. wrep --help)" >&2; exit 2 ;;
+        -*) echo "wrep: неизвестная опция: $1 (см. wrep --help)" >&2; exit 2 ;;
+        *) CMD+=("$1"); shift ;;
+    esac
+done
+
+# Последний позиционный как интервал: wrep 'cmd' 1
+if [[ -z "$INTERVAL" && "$CMD_DASHDASH" -eq 0 && "${#CMD[@]}" -ge 2 ]]; then
+    last="${CMD[${#CMD[@]}-1]}"
+    if is_number "$last"; then
+        INTERVAL="$last"
+        unset 'CMD[${#CMD[@]}-1]'
+    fi
+fi
+[[ -z "$INTERVAL" ]] && INTERVAL=2
+
+# ─── валидация ───
+if ! is_number "$INTERVAL" || is_zero "$INTERVAL"; then
+    echo "wrep: интервал должен быть числом > 0, получили: '$INTERVAL'" >&2
+    exit 2
+fi
+# защита от абсурда (сутки максимум)
+if [[ "$INTERVAL" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    intpart="${INTERVAL%%.*}"
+    if [[ "$intpart" =~ ^[0-9]+$ ]] && (( 10#$intpart > 86400 )); then
+        echo "wrep: интервал слишком большой (макс 86400с)" >&2
+        exit 2
+    fi
+fi
+case "$COLOR_MODE" in
+    always|never|auto) ;;
+    *) echo "wrep: --color должен быть always|auto|never" >&2; exit 2 ;;
+esac
+if (( ${#CMD[@]} == 0 )); then
+    echo "wrep: нет команды. Пример: wrep 'wtemp --plain' 1" >&2
+    exit 2
+fi
+
+# Строка для шапки (как ввёл пользователь)
+if (( ${#CMD[@]} == 1 )); then
+    CMD_STR="${CMD[0]}"
+else
+    CMD_STR="${CMD[*]}"
+fi
+
+# Как запускать: всегда через bash -c, чтобы работали трубы/редиректы.
+# Один элемент - как есть; несколько - склеиваем с %q-экранированием,
+# чтобы аргументы с пробелами (имена файлов) не разбивались.
+if (( ${#CMD[@]} == 1 )); then
+    CMD_RUN="${CMD[0]}"
+else
+    CMD_RUN=""
+    _q=""
+    for _a in "${CMD[@]}"; do
+        printf -v _q '%q' "$_a"
+        CMD_RUN+="${_q} "
+    done
+    CMD_RUN="${CMD_RUN% }"
+    unset _q _a
+fi
+
+# ─── --ns: запрет автосна (ультралегко: 1 фоновый процесс) ───
+# systemd-inhibit держит лок sleep:idle пока жив `sleep infinity`,
+# плюс каждый тик сбрасываем X11-скринсейвер (KDE/X11) если есть.
+INHIBIT_PID=""
+HAVE_XDG=0
+NS_TAG=""
+if (( NO_SLEEP )); then
+    NS_TAG=" · 🚫💤 no-sleep"
+    command -v xdg-screensaver >/dev/null 2>&1 && HAVE_XDG=1
+    if command -v systemd-inhibit >/dev/null 2>&1; then
+        systemd-inhibit --what=idle:sleep --who=wrep \
+            --why="wrep --ns: $CMD_STR" sleep infinity &
+        INHIBIT_PID=$!
+        # если inhibit умер сразу (нет dbus/systemd) - не держим мёртвый PID
+        sleep 0.1
+        kill -0 "$INHIBIT_PID" 2>/dev/null || INHIBIT_PID=""
+        if [[ -z "$INHIBIT_PID" && "$HAVE_XDG" -eq 0 ]]; then
+            echo "wrep: --ns: systemd-inhibit недоступен и xdg-screensaver нет - сон не заблокирован" >&2
+        fi
+    elif (( ! HAVE_XDG )); then
+        echo "wrep: --ns: нет ни systemd-inhibit, ни xdg-screensaver - сон не заблокирован" >&2
+    fi
+fi
+
+# ─── цвета и tty ───
+TTY=0
+[[ -t 1 ]] && TTY=1
+USE_COLOR=0
+if [[ "$COLOR_MODE" == "always" ]]; then USE_COLOR=1
+elif [[ "$COLOR_MODE" == "auto" && "$TTY" -eq 1 ]]; then
+    [[ -n "${NO_COLOR:-}" || "${TERM:-}" == "dumb" ]] || USE_COLOR=1
+fi
+
+if (( USE_COLOR )); then
+    B=$'\033[1;36m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+    R=$'\033[1;31m'; RESET=$'\033[0m'
+else
+    B=""; BOLD=""; DIM=""; R=""; RESET=""
+fi
+
+TMP=""
+cleanup() {
+    if [[ -n "${INHIBIT_PID:-}" ]]; then kill "$INHIBIT_PID" 2>/dev/null || true; fi
+    [[ -n "$TMP" && -f "$TMP" ]] && rm -f -- "$TMP"
+    if (( TTY )) && command -v tput >/dev/null 2>&1; then
+        tput cnorm 2>/dev/null || printf '\033[?25h'
+    fi
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+
+if (( TTY )); then
+    # спрятать курсор, очистить один раз
+    if command -v tput >/dev/null 2>&1; then
+        tput civis 2>/dev/null || true
+        tput clear 2>/dev/null || printf '\033[H\033[J'
+    else
+        printf '\033[?25l\033[H\033[J'
+    fi
+    # пересоздаём курсор вручную при выходе (в cleanup)
+fi
+
+TMP="$(mktemp /tmp/wrep.XXXXXX 2>/dev/null || mktemp -t wrep.XXXXXX 2>/dev/null)" || TMP="/tmp/wrep.$$.$RANDOM"
+: > "$TMP" 2>/dev/null || true
+
+n=0
+while true; do
+    n=$(( n + 1 ))
+    now="$(date '+%H:%M:%S' 2>/dev/null || printf '??:??:??')"
+    # --ns: сброс X11 idle-таймера каждый тик (systemd-лок уже держит сон)
+    if (( NO_SLEEP && HAVE_XDG )); then
+        xdg-screensaver reset >/dev/null 2>&1 || true
+    fi
+
+    # запуск: вывод в файл, чтобы не мигало
+    rc=0
+    bash -c "$CMD_RUN" >"$TMP" 2>&1 || rc=$?
+
+    if (( TTY )); then
+        # домой + чистка до конца экрана
+        if command -v tput >/dev/null 2>&1; then
+            tput cup 0 0 2>/dev/null || printf '\033[H'
+            tput ed 2>/dev/null || printf '\033[J'
+        else
+            printf '\033[H\033[J'
+        fi
+        if (( ! NO_TITLE )); then
+            if (( rc != 0 )); then
+                printf '%s⚡ wrep%s %s«%s»%s · каждые %sс · #%d · %s%s · %s✖ exit %d%s · %sCtrl+C - выход%s\n' \
+                    "$B" "$RESET" "$BOLD" "$CMD_STR" "$RESET" "$INTERVAL" "$n" "$now" "$NS_TAG" "$R" "$rc" "$RESET" "$DIM" "$RESET"
+            else
+                printf '%s⚡ wrep%s %s«%s»%s · каждые %sс · #%d · %s%s · %sCtrl+C - выход%s\n' \
+                    "$B" "$RESET" "$BOLD" "$CMD_STR" "$RESET" "$INTERVAL" "$n" "$now" "$NS_TAG" "$DIM" "$RESET"
+            fi
+            printf '%s%s%s\n' "$DIM" "────────────────────────────────────────" "$RESET"
+        fi
+        cat -- "$TMP"
+    else
+        # пайп/файл: без очистки, блоками
+        if (( ! NO_TITLE )); then
+            if (( rc != 0 )); then
+                printf '==> [%s] #%d cmd: %s (exit %d, каждые %sс%s)\n' "$now" "$n" "$CMD_STR" "$rc" "$INTERVAL" "$NS_TAG"
+            else
+                printf '==> [%s] #%d cmd: %s (каждые %sс%s)\n' "$now" "$n" "$CMD_STR" "$INTERVAL" "$NS_TAG"
+            fi
+        fi
+        cat -- "$TMP"
+    fi
+
+    if (( ERREXIT && rc != 0 )); then exit "$rc"; fi
+    sleep "$INTERVAL" || exit 0
+done

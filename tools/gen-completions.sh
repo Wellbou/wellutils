@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 TOOLS="wellusb wellpci wellblock wellmem wellmod wellsensors wellhw wellper
-wellgpu wellcpu wellfetch wellup wellnet wellpower welldoctor whtml"
+wellgpu wellcpu wellfetch wellup wellnet wellpower welldoctor whtml wrep"
 
 # ─── help parser ────────────────────────────────────────────────
 # Emits one record per option line:  longs|shorts|kind|choices|desc

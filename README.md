@@ -244,6 +244,15 @@ completions.
 | `wellpower`   | Battery wear, cycles, charge thresholds, power profiles       |
 | `welldoctor`  | Health aggregator for cron: SMART, temps, units, disk         |
 | `whtml`       | Offline HTML system report, CLI-styled.                       |
+| `wrep`        | Re-runs any command with in-place refresh, `--ns` blocks sleep |
+
+`wrep` is a lightweight `watch`: it keeps the command output on screen,
+redrawing in place:
+
+```sh
+wrep 'wtemp --plain' 1        # live temperatures, refresh every second
+wrep --ns -n 5 -- df -h       # disk usage, auto-sleep blocked meanwhile
+```
 
 Short aliases are installed as commands: `wusb`, `wpci`, `wblock`,
 `wcpu`, `wgpu`, `wmem`/`wram`/`wellram`, `wmod`, `wsensors`/`wtemp`,
