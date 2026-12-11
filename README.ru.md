@@ -65,6 +65,8 @@ $ well fetch
 - [Зависимости](#зависимости)
 - [Лицензия](#лицензия)
 
+Мой сайт: https://wellbou.cyou (посмотрите, пожалуйста!)
+
 ## Установка
 
 ### Любой Linux (Arch, Fedora, Debian, Ubuntu, Bodhi, openSUSE, Alpine, ...)
